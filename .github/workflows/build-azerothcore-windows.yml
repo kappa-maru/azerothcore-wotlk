@@ -1,0 +1,116 @@
+name: Build AzerothCore Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MYSQL_VERSION: 8.4.9
+  BOOST_ROOT: C:\local\boost_1_87_0
+  MYSQL_DIR: C:\mysql
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout AzerothCore
+        uses: actions/checkout@v7
+
+      - name: Cache Boost and MySQL
+        uses: actions/cache@v6
+        with:
+          path: |
+            C:\local\boost_1_87_0
+            C:\mysql
+          key: win-deps-boost-1.87.0-mysql-${{ env.MYSQL_VERSION }}
+
+      - name: Install Boost
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path "$env:BOOST_ROOT\lib64-msvc-14.3") { Write-Host 'Boost restored from cache'; exit 0 }
+          $exe = "$env:RUNNER_TEMP\boost.exe"
+          # SourceForge returns an HTML page to browser user agents, so send a different one
+          $request = @{
+            Uri               = 'https://downloads.sourceforge.net/project/boost/boost-binaries/1.87.0/boost_1_87_0-msvc-14.3-64.exe'
+            OutFile           = $exe
+            UserAgent         = 'azerothcore-ci'
+            MaximumRetryCount = 3
+            RetryIntervalSec  = 15
+          }
+          Invoke-WebRequest @request
+          if ((Get-Item $exe).Length -lt 50MB) { throw 'Boost download is too small, probably an HTML page.' }
+          $p = Start-Process $exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$env:BOOST_ROOT" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Boost installer failed: $($p.ExitCode)" }
+          if (-not (Test-Path "$env:BOOST_ROOT\lib64-msvc-14.3")) { throw 'Boost libraries are missing.' }
+
+      - name: Install MySQL client files
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path "$env:MYSQL_DIR\lib\libmysql.lib") { Write-Host 'MySQL restored from cache'; exit 0 }
+          $zip = "$env:RUNNER_TEMP\mysql.zip"
+          $request = @{
+            Uri               = "https://cdn.mysql.com/archives/mysql-8.4/mysql-$env:MYSQL_VERSION-winx64.zip"
+            OutFile           = $zip
+            UserAgent         = 'Mozilla/5.0'
+            MaximumRetryCount = 3
+            RetryIntervalSec  = 15
+          }
+          Invoke-WebRequest @request
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\mysql" -Force
+          if (Test-Path $env:MYSQL_DIR) { Remove-Item $env:MYSQL_DIR -Recurse -Force }
+          Move-Item "$env:RUNNER_TEMP\mysql\mysql-$env:MYSQL_VERSION-winx64" $env:MYSQL_DIR
+          if (-not (Test-Path "$env:MYSQL_DIR\lib\libmysql.lib")) { throw 'libmysql.lib is missing.' }
+
+      - name: Locate OpenSSL
+        run: |
+          # Already installed on the runner image
+          $root = @($env:OPENSSL_ROOT_DIR, 'C:\Program Files\OpenSSL', 'C:\Program Files\OpenSSL-Win64') |
+            Where-Object { $_ -and (Test-Path "$_\include\openssl\opensslv.h") } |
+            Select-Object -First 1
+          if (-not $root) { throw 'OpenSSL was not found on the runner.' }
+          "OPENSSL_ROOT_DIR=$root" >> $env:GITHUB_ENV
+          Write-Host "Using OpenSSL at $root"
+
+      - name: Configure
+        run: |
+          # Forward slashes: CMake can misread backslashes in paths as escapes
+          $prefix = "$env:GITHUB_WORKSPACE/dist".Replace('\', '/')
+          $mysql = $env:MYSQL_DIR.Replace('\', '/')
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            "-DCMAKE_INSTALL_PREFIX=$prefix" `
+            "-DTOOLS_BUILD=all" `
+            "-DMYSQL_INCLUDE_DIR=$mysql/include" `
+            "-DMYSQL_LIBRARY=$mysql/lib/libmysql.lib"
+
+      - name: Build
+        run: cmake --build build --config RelWithDebInfo --parallel
+
+      - name: Install
+        run: cmake --install build --config RelWithDebInfo
+
+      - name: Add runtime files
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item "$env:MYSQL_DIR\lib\libmysql.dll" dist
+          Copy-Item "$env:OPENSSL_ROOT_DIR\bin\libcrypto-3-x64.dll" dist
+          Copy-Item "$env:OPENSSL_ROOT_DIR\bin\libssl-3-x64.dll" dist
+          # SQL files used by the automatic database setup and updates
+          New-Item -ItemType Directory -Force dist\source\data | Out-Null
+          Copy-Item data\sql dist\source\data -Recurse
+          foreach ($f in 'worldserver.exe', 'authserver.exe') {
+            if (-not (Test-Path "dist\$f")) { throw "$f was not produced." }
+          }
+
+      - name: Upload server
+        uses: actions/upload-artifact@v4
+        with:
+          name: azerothcore-windows-x64
+          path: dist/
+          if-no-files-found: error
